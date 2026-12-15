@@ -71,7 +71,7 @@ func TestWeights_WeightFor_ExactBeatsEqualLengthPrefix(t *testing.T) {
 	weights, err := ParseWeights([]string{"42909:10", "42909*:0", "*:1"})
 	require.NoError(t, err)
 	for i := 0; i < 100; i++ {
-		require.Equal(t, 10, weights.WeightFor(42909)) // Exact must win regardless of map iteration order
+		require.Equal(t, 10.0, weights.WeightFor(42909)) // Exact must win regardless of map iteration order
 	}
 }
 

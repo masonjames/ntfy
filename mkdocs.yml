@@ -7,6 +7,10 @@ repo_name: binwiederhier/ntfy
 repo_url: https://github.com/binwiederhier/ntfy
 edit_uri: blob/main/docs/
 
+# Internal developer docs stay in the repo, off docs.ntfy.sh
+exclude_docs: |
+  internal/
+
 theme:
   name: material
   font: false
@@ -105,6 +109,7 @@ nav:
       - "Deprecation notices": deprecations.md
       - "Development": develop.md
       - "Contributing": contributing.md
+      - "AI policy": ai-policy.md
       - "Privacy policy": privacy.md
       - "Terms of Service": terms.md
       - "Contact": contact.md

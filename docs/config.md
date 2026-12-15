@@ -1,10 +1,10 @@
 # Configuring the ntfy server
-The ntfy server can be configured in three ways: using a config file (typically at `/etc/ntfy/server.yml`,
-see [server.yml](https://github.com/binwiederhier/ntfy/blob/main/server/server.yml)), via command line arguments
+The ntfy server can be configured in three ways: using a config file (typically at `/etc/ntfy/server.yml`, 
+see [server.yml](https://github.com/binwiederhier/ntfy/blob/main/server/server.yml)), via command line arguments 
 or using environment variables.
 
 ## Quick start
-By default, simply running `ntfy serve` will start the server at port 80. No configuration needed. Batteries included 😀.
+By default, simply running `ntfy serve` will start the server at port 80. No configuration needed. Batteries included 😀. 
 If everything works as it should, you'll see something like this:
 ```
 $ ntfy serve
@@ -12,7 +12,7 @@ $ ntfy serve
 ```
 
 You can immediately start [publishing messages](publish.md), or subscribe via the [Android app](subscribe/phone.md),
-[the web UI](subscribe/web.md), or simply via [curl or your favorite HTTP client](subscribe/api.md). To configure
+[the web UI](subscribe/web.md), or simply via [curl or your favorite HTTP client](subscribe/api.md). To configure 
 the server further, check out the [config options table](#config-options) or simply type `ntfy serve --help` to
 get a list of [command line options](#command-line-options).
 
@@ -23,6 +23,10 @@ get a list of [command line options](#command-line-options).
 
 The most basic settings are `base-url` (the external URL of the ntfy server), the HTTP/HTTPS listen address (`listen-http`
 and `listen-https`), and socket path (`listen-unix`). All the other things are additional features.
+
+`listen-http` may list several comma-separated addresses, e.g. `10.0.0.5:2586,10.0.0.5:2588`. This is useful behind a
+load balancer: it connects to each address from one source IP, so a single address caps it at ~63k connections (one per
+source port), and every extra address adds as many again.
 
 Here are a few working sample configs using a `/etc/ntfy/server.yml` file:
 
@@ -65,7 +69,7 @@ Here are a few working sample configs using a `/etc/ntfy/server.yml` file:
 
 === "server.yml (ntfy.sh config)"
     ``` yaml
-    # All the things: Behind a proxy, Firebase, cache, attachments,
+    # All the things: Behind a proxy, Firebase, cache, attachments, 
     # SMTP publishing & receiving
 
     base-url: "https://ntfy.sh"
@@ -406,7 +410,7 @@ This generator helps you configure your self-hosted ntfy instance. It's not full
 </div>
 
 ## Database options
-ntfy uses a database for storing messages ([message cache](#message-cache)), users and [access control](#access-control), and [web push](#web-push) subscriptions.
+ntfy uses a database for storing messages ([message cache](#message-cache)), users and [access control](#access-control) (which includes the visitors' daily usage counts, see [message limits](#message-limits)), and [web push](#web-push) subscriptions.
 You can choose between **SQLite** and **PostgreSQL** as the database backend.
 
 ### SQLite
@@ -433,8 +437,9 @@ You can also set this via the environment variable `NTFY_DATABASE_URL` or the co
 
 To offload read-heavy queries from the primary database, you can optionally configure one or more read replicas
 using the `database-replica-urls` option. When configured, non-critical read-only queries (e.g. fetching messages, checking access permissions, etc)
-are distributed across the replicas using round-robin, while all writes and correctness-critical reads continue to go
-to the primary. If a replica becomes unhealthy, ntfy automatically falls back to the primary until the replica recovers.
+go to the replica with the fewest connections in use (round-robin among equally busy ones), while all writes and
+correctness-critical reads continue to go to the primary. A replica that slows down piles up connections and stops
+getting new reads until it catches up. If every replica becomes unhealthy, ntfy falls back to the primary.
 You can also set this via the environment variable `NTFY_DATABASE_REPLICA_URLS` (comma-separated) or the command line
 flag `--database-replica-urls`.
 
@@ -444,12 +449,12 @@ Examples:
     ```yaml
     database-url: "postgres://user:pass@host:5432/ntfy"
     ```
-
+    
 === "With SSL and pool tuning"
     ```yaml
     database-url: "postgres://user:pass@host:5432/ntfy?sslmode=require&pool_max_conns=50&pool_conn_max_idle_time=5m"
     ```
-
+    
 === "With CA certificate"
     ```yaml
     database-url: "postgres://user:pass@host:25060/ntfy?sslmode=require&sslrootcert=/etc/ntfy/db-ca-cert.pem&pool_max_conns=30"
@@ -473,20 +478,43 @@ the primary and replica URLs):
 | Parameter                 | Default | Description                                                                      |
 |---------------------------|---------|----------------------------------------------------------------------------------|
 | `pool_max_conns`          | 10      | Maximum number of open connections to the database                               |
-| `pool_max_idle_conns`     | -       | Maximum number of idle connections in the pool                                   |
+| `pool_max_idle_conns`     | = `pool_max_conns` | Maximum number of idle connections in the pool                          |
 | `pool_conn_max_lifetime`  | -       | Maximum amount of time a connection may be reused (Go duration, e.g. `5m`, `1h`) |
 | `pool_conn_max_idle_time` | -       | Maximum amount of time a connection may be idle (Go duration, e.g. `30s`, `5m`)  |
+
+For a busy server, the recommended settings are `pool_max_conns=30&pool_conn_max_lifetime=15m&pool_conn_max_idle_time=5m`
+on the primary and on every replica (this is what ntfy.sh runs). The reasoning:
+
+* `pool_max_conns`: the message writer uses one connection per batch, and every other query (polls, access checks,
+  stats) uses one for a few milliseconds, so 30 covers publish bursts of hundreds of messages per second. Make sure the
+  PostgreSQL `max_connections` setting covers the pool size times the number of ntfy instances, plus other clients.
+* `pool_max_idle_conns`: leave it at the default (equal to `pool_max_conns`). A smaller value closes connections after
+  every burst, so the next burst pays a DNS lookup, a TCP/TLS handshake and authentication per query.
+* `pool_conn_max_lifetime`: a long-lived PostgreSQL backend keeps growing (statement and catalog caches are never given
+  back), and a managed database may move to a new address on failover; recycling connections every 15 minutes bounds
+  both without noticeable churn.
+* `pool_conn_max_idle_time`: releases connections the server does not need overnight; under steady traffic the pool
+  rotates through all connections, so the limit never triggers.
+
+To size the pools, watch the `ntfy_db_pool_*` [metrics](#monitoring), one series per pool (`role` is `primary` or
+`replica`): `ntfy_db_pool_connections_in_use` is how many connections are busy right now, and `ntfy_db_pool_waits_total`
+and `ntfy_db_pool_wait_seconds_total` count queries that had to wait for a free connection. The open connection count
+says little, since the pool rotates through all of them. Waits that keep going up mean the pool is too small.
+
+`ntfy_db_up` is 1 if the server reached the pool's database at its last health check (a ping every 30 seconds), and 0
+if not, one series per pool like the above. Alert on `ntfy_db_up{role="primary"} == 0`: a server that cannot reach its
+primary cannot publish or authenticate, and enforces the daily limits on its own until it is back.
 
 
 ## Message cache
 If desired, ntfy can temporarily keep notifications in an in-memory or an on-disk cache. Caching messages for a short period
 of time is important to allow [phones](subscribe/phone.md) and other devices with brittle Internet connections to be able to retrieve
-notifications that they may have missed.
+notifications that they may have missed. 
 
 By default, ntfy keeps messages **in-memory for 12 hours**, which means that **cached messages do not survive an application
 restart**. You can override this behavior by setting `cache-file` (SQLite) or `database-url` (PostgreSQL).
 
-* `cache-duration`: defines the duration for which messages are stored in the cache (default is `12h`).
+* `cache-duration`: defines the duration for which messages are stored in the cache (default is `12h`). 
 
 You can also entirely disable the cache by setting `cache-duration` to `0`. When the cache is disabled, messages are only
 passed on to the connected subscribers, but never stored on disk or even kept in memory longer than is needed to forward
@@ -511,11 +539,12 @@ The following config options are relevant to attachments:
 * `attachment-cache-dir` is the cache directory for attached files, or an S3 URL for object storage
 * `attachment-total-size-limit` is the size limit of the attachment storage (default: 5G)
 * `attachment-file-size-limit` is the per-file attachment size limit (e.g. 300k, 2M, 100M, default: 15M)
-* `attachment-expiry-duration` is the duration after which uploaded attachments will be deleted (e.g. 3h, 20h, default: 3h)
+* `attachment-expiry-duration` is the duration after which uploaded attachments will be deleted (e.g. 3h, 20h, default: 3h). Attachments never outlive
+  their message, so this is capped at `cache-duration`; set `cache-duration` at least as high if you want longer-lived attachments.
 
 !!! warning
     ntfy takes full control over the attachment directory or S3 bucket. Files that match the message ID format without
-    entries in the message table will be deleted. **Do not use a directory or S3 bucket that is also used for something else.**
+    entries in the message table will be deleted. **Do not use a directory or S3 bucket that is also used for something else.** 
 
 Please also refer to the [rate limiting](#rate-limiting) settings below, specifically `visitor-attachment-total-size-limit`
 and `visitor-attachment-daily-bandwidth-limit`. Setting these conservatively is necessary to avoid abuse.
@@ -542,7 +571,7 @@ Here's an example config using the local filesystem for attachment storage:
 
 ### S3 storage
 As an alternative to the local filesystem, you can store attachments in an S3-compatible object store (e.g. [AWS S3](https://aws.amazon.com/s3/),
-[DigitalOcean Spaces](https://www.digitalocean.com/products/spaces)). This is useful for HA/cloud deployments where you don't want to rely on local disk storage.
+[DigitalOcean Spaces](https://www.digitalocean.com/products/spaces)). This is useful for HA/cloud deployments where you don't want to rely on local disk storage. 
 To use an S3-compatible storage for attachments, set `attachment-cache-dir` to an S3 URL with the following format:
 
 ```
@@ -577,7 +606,7 @@ add `&disable_http2=true` to force HTTP/1.1 connections.
 
 !!! info
     ntfy.sh is hosted and sponsored by DigitalOcean. I can highly recommend their public cloud offering. It's been rock solid
-    for 4 years. They offer an S3-compatible storage for $5/month and 250 GB of storage, with 1 TiB of bandwidth.
+    for 4 years. They offer an S3-compatible storage for $5/month and 250 GB of storage, with 1 TiB of bandwidth. 
     Also, if you **use [this referral link](https://m.do.co/c/442b929528db), you can get $200 credit**.
 
 For AWS S3, the IAM user needs the following permissions on the bucket:
@@ -610,29 +639,29 @@ For AWS S3, the IAM user needs the following permissions on the bucket:
 
 ## Access control
 By default, the ntfy server is open for everyone, meaning **everyone can read and write to any topic** (this is how
-ntfy.sh is configured). To restrict access to your own server, you can optionally configure authentication and authorization.
+ntfy.sh is configured). To restrict access to your own server, you can optionally configure authentication and authorization. 
 
-ntfy's auth implements two roles (`user` and `admin`) and per-topic `read` and `write` permissions using an
-[access control list (ACL)](https://en.wikipedia.org/wiki/Access-control_list). Access control entries can be applied
-to users as well as the special everyone user (`*`), which represents anonymous API access.
+ntfy's auth implements two roles (`user` and `admin`) and per-topic `read` and `write` permissions using an 
+[access control list (ACL)](https://en.wikipedia.org/wiki/Access-control_list). Access control entries can be applied 
+to users as well as the special everyone user (`*`), which represents anonymous API access. 
 
 To set up auth, **configure the following options**:
 
-* `auth-file` is the user/access database (SQLite); it is created automatically if it doesn't already exist; suggested
-  location `/var/lib/ntfy/user.db` (easiest if deb/rpm package is used). Alternatively, if `database-url` is set,
+* `auth-file` is the user/access database (SQLite); it is created automatically if it doesn't already exist; suggested 
+  location `/var/lib/ntfy/user.db` (easiest if deb/rpm package is used). Alternatively, if `database-url` is set, 
   auth is automatically enabled using PostgreSQL (see [database options](#database-options)).
 * `auth-default-access` defines the default/fallback access if no access control entry is found; it can be
   set to `read-write` (default), `read-only`, `write-only` or `deny-all`. **If you are setting up a private instance,
   you'll want to set this to `deny-all`** (see [private instance example](#example-private-instance)).
 
-Once configured, you can use
+Once configured, you can use 
 
 - the `ntfy user` command and the `auth-users` config option to [add or modify users](#users-and-roles)
 - the `ntfy access` command and the `auth-access` option to [modify the access control list](#access-control-list-acl)
 and topic patterns, and
 - the `ntfy token` command and the `auth-tokens` config option to [manage access tokens](#access-tokens) for users.
 
-These commands **directly edit the auth database** (as defined in `auth-file`), so they only work on the server,
+These commands **directly edit the auth database** (as defined in `auth-file`), so they only work on the server, 
 and only if the user accessing them has the right permissions.
 
 ### Users and roles
@@ -643,7 +672,7 @@ Users can be added to the ntfy user database in two different ways
 
 #### Users via the CLI
 The `ntfy user` command allows you to add/remove/change users in the ntfy user database, as well as change
-passwords or roles (`user` or `admin`). In practice, you'll often just create one admin
+passwords or roles (`user` or `admin`). In practice, you'll often just create one admin 
 user with `ntfy user add --role=admin ...` and be done with all this (see [example below](#example-private-instance)).
 
 **Roles:**
@@ -656,7 +685,7 @@ user with `ntfy user add --role=admin ...` and be done with all this (see [examp
 
 ```
 ntfy user list                     # Shows list of users (alias: 'ntfy access')
-ntfy user add phil                 # Add regular user phil
+ntfy user add phil                 # Add regular user phil  
 ntfy user add --role=admin phil    # Add admin user phil
 ntfy user del phil                 # Delete user phil
 ntfy user change-pass phil         # Change password for user phil
@@ -685,7 +714,7 @@ Here's an example with two users: `phil` is an admin, `ben` is a regular user.
 
 === "Declarative users via env variables"
     ```
-    # Comma-separated list, use single quotes to avoid issues with the bcrypt hash
+    # Comma-separated list, use single quotes to avoid issues with the bcrypt hash 
     NTFY_AUTH_FILE='/var/lib/ntfy/user.db'
     NTFY_AUTH_USERS='phil:$2a$10$YLiO8U21sX1uhZamTLJXHuxgVC0Z/GKISibrKCLohPgtG7yIxSk4C:admin,ben:$2a$10$NKbrNb7HPMjtQXWJ0f1pouw03LDLT/WzlO9VAv44x84bRCkh19h6m:user'
     ```
@@ -718,20 +747,20 @@ ntfy access USERNAME                   # Shows access control entries for USERNA
 ntfy access USERNAME TOPIC PERMISSION  # Allow/deny access for USERNAME to TOPIC
 ```
 
-A `USERNAME` is an existing user, as created with `ntfy user add` (see [users and roles](#users-and-roles)), or the
+A `USERNAME` is an existing user, as created with `ntfy user add` (see [users and roles](#users-and-roles)), or the 
 anonymous user `everyone` or `*`, which represents clients that access the API without username/password.
 
 A `TOPIC` is either a specific topic name (e.g. `mytopic`, or `phil_alerts`), or a wildcard pattern that matches any
-number of topics (e.g. `alerts_*` or `ben-*`). Only the wildcard character `*` is supported. It stands for zero to any
+number of topics (e.g. `alerts_*` or `ben-*`). Only the wildcard character `*` is supported. It stands for zero to any 
 number of characters.
 
 A `PERMISSION` is any of the following supported permissions:
 
-* `read-write` (alias: `rw`): Allows [publishing messages](publish.md) to the given topic, as well as
+* `read-write` (alias: `rw`): Allows [publishing messages](publish.md) to the given topic, as well as 
   [subscribing](subscribe/api.md) and reading messages
 * `read-only` (aliases: `read`, `ro`): Allows only subscribing and reading messages, but not publishing to the topic
 * `write-only` (aliases: `write`, `wo`): Allows only publishing to the topic, but not subscribing to it
-* `deny` (alias: `none`): Allows neither publishing nor subscribing to a topic
+* `deny` (alias: `none`): Allows neither publishing nor subscribing to a topic 
 
 **Example commands** (type `ntfy access --help` for more details):
 ```
@@ -767,14 +796,14 @@ to topic `garagedoor` and all topics starting with the word `alerts` (wildcards)
 
 #### ACL entries via the config
 As an alternative to manually creating ACL entries via the `ntfy access` CLI command, you can provision access control
-entries declaratively in the `server.yml` file by adding them to the `auth-access` array, similar to the `auth-users`
+entries declaratively in the `server.yml` file by adding them to the `auth-access` array, similar to the `auth-users` 
 option (see [users via the config](#users-via-the-config).
 
 The `auth-access` option is a list of access control entries that are automatically created/updated when the server starts.
 When entries are removed, they are deleted from the database. Each entry is defined in the format `<username>:<topic-pattern>:<access>`.
 
 The `<username>` can be any existing, provisioned user as defined in the `auth-users` section (see [users via the config](#users-via-the-config)),
-or `everyone`/`*` for anonymous access. The `<topic-pattern>` can be a specific topic name or a pattern with wildcards (`*`). The
+or `everyone`/`*` for anonymous access. The `<topic-pattern>` can be a specific topic name or a pattern with wildcards (`*`). The 
 `<access>` can be one of the following:
 
 * `read-write` or `rw`: Allows both publishing to and subscribing to the topic
@@ -827,7 +856,7 @@ You can create access tokens in two different ways:
 
 #### Tokens via the CLI
 The `ntfy token` command can be used to manage access tokens for users. Tokens can have labels, and they can expire
-automatically (or never expire). Each user can have up to 60 tokens (hardcoded).
+automatically (or never expire). Each user can have up to 60 tokens (hardcoded). 
 
 **Example commands** (type `ntfy token --help` or `ntfy token COMMAND --help` for more details):
 ```
@@ -859,7 +888,7 @@ When entries are removed, they are deleted from the database. Each entry is defi
 
 The `<username>` must be an existing, provisioned user, as defined in the `auth-users` section (see [users via the config](#users-via-the-config)).
 The `<token>` is a valid access token, which must start with `tk_` and be 32 characters long (including the prefix). You can generate
-random tokens using the `ntfy token generate` command. The optional `<label>` is a human-readable label for the token,
+random tokens using the `ntfy token generate` command. The optional `<label>` is a human-readable label for the token, 
 which can be used to identify it later.
 
 Once configured, these tokens can be used to authenticate API requests just like tokens created via the CLI.
@@ -890,15 +919,33 @@ In this example, the `auth-users` section defines two users, `phil` and `backup-
 defines access tokens for these users. `phil` has a token `tk_3gd7d2yftt4b8ixyfe9mnmro88o76`, while `backup-service`
 has a token `tk_f099we8uzj7xi5qshzajwp6jffvkz` with the label "Backup script".
 
+### Admin socket
+!!! warning
+    The admin socket is **experimental**. Options and behavior may still change between releases. The `ntfy user`,
+    `ntfy access`, `ntfy token` and `ntfy tier` commands do not use it yet; they still write to the database directly.
+
+ntfy can serve its admin API on a local unix socket, set with `experimental-listen-admin-unix` (e.g.
+`/run/ntfy/admin.sock`). It is off by default.
+
+The socket needs no password or token: **being able to open the socket is the authorization**. It is created with
+mode `0660` in a directory with mode `0750`, both owned by the user ntfy runs as, so only that user, members of its group
+and `root` can use it. With the Debian/Ubuntu/Fedora packages, the shipped systemd unit creates `/run/ntfy` (via
+`RuntimeDirectory=ntfy`), so a socket there just works.
+
+The socket is only opened if [access control](#access-control) is configured (`auth-file` or `database-url`). If the
+server cannot create the socket, it logs a warning at startup and runs without it. The admin socket is not available on
+Windows. Pick a directory that only the ntfy user can write to; otherwise the server logs a warning at startup, since
+other users may be able to use or replace the socket.
+
 ### Example: Private instance
 The easiest way to configure a private instance is to set `auth-default-access` to `deny-all` in the `server.yml`,
-and to configure users in the `auth-users` section (see [users via the config](#users-via-the-config)),
+and to configure users in the `auth-users` section (see [users via the config](#users-via-the-config)), 
 access control entries in the `auth-access` section (see [ACL entries via the config](#acl-entries-via-the-config)),
 and access tokens in the `auth-tokens` section (see [access tokens via the config](#tokens-via-the-config)).
 
 Here's an example that defines a single admin user `phil` with the password `mypass`, and a regular user `backup-script`
 with the password `backup-script`. The admin user has full access to all topics, while regular user can only
-access the `backups` topic with read-write permissions. `phil` has a token `tk_3gd7d2yftt4b8ixyfe9mnmro88o76`
+access the `backups` topic with read-write permissions. `phil` has a token `tk_3gd7d2yftt4b8ixyfe9mnmro88o76` 
 with the label "My personal token". The `auth-default-access` is set to `deny-all`, which means
 that all other users and anonymous access are denied by default.
 
@@ -924,8 +971,8 @@ that all other users and anonymous access are denied by default.
     NTFY_AUTH_TOKENS='phil:tk_3gd7d2yftt4b8ixyfe9mnmro88o76:My personal token'
     ```
 
-Once you've done that, you can publish and subscribe using [Basic Auth](https://en.wikipedia.org/wiki/Basic_access_authentication)
-with the given username/password. Be sure to use HTTPS to avoid eavesdropping and exposing your password.
+Once you've done that, you can publish and subscribe using [Basic Auth](https://en.wikipedia.org/wiki/Basic_access_authentication) 
+with the given username/password. Be sure to use HTTPS to avoid eavesdropping and exposing your password. 
 
 Here's a simple example (using the credentials of the `phil` user):
 
@@ -987,7 +1034,7 @@ Here's a simple example (using the credentials of the `phil` user):
     file_get_contents('https://ntfy.example.com/mysecrets', false, stream_context_create([
         'http' => [
             'method' => 'POST', // PUT also works
-            'header' =>
+            'header' => 
                 'Content-Type: text/plain\r\n' .
                 'Authorization: Basic cGhpbDpteXBhc3M=',
             'content' => 'Look ma, with auth'
@@ -996,12 +1043,12 @@ Here's a simple example (using the credentials of the `phil` user):
     ```
 
 ### Example: UnifiedPush
-[UnifiedPush](https://unifiedpush.org) requires that the [application server](https://unifiedpush.org/developers/spec/definitions/#application-server) (e.g. Synapse, Fediverse Server, …)
-has anonymous write access to the [topic](https://unifiedpush.org/developers/spec/definitions/#endpoint) used for push messages.
-The topic names used by UnifiedPush all start with the `up*` prefix. Please refer to the
+[UnifiedPush](https://unifiedpush.org) requires that the [application server](https://unifiedpush.org/developers/spec/definitions/#application-server) (e.g. Synapse, Fediverse Server, …) 
+has anonymous write access to the [topic](https://unifiedpush.org/developers/spec/definitions/#endpoint) used for push messages. 
+The topic names used by UnifiedPush all start with the `up*` prefix. Please refer to the 
 **[UnifiedPush documentation](https://unifiedpush.org/users/distributors/ntfy/#limit-access-to-some-users-acl)** for more details.
 
-To enable support for UnifiedPush for private servers (i.e. `auth-default-access: "deny-all"`), you should either
+To enable support for UnifiedPush for private servers (i.e. `auth-default-access: "deny-all"`), you should either 
 allow anonymous write access for the entire prefix or explicitly per topic:
 
 === "Prefix"
@@ -1015,25 +1062,25 @@ allow anonymous write access for the entire prefix or explicitly per topic:
     ```
 
 ## E-mail notifications
-To allow forwarding messages via e-mail, you can configure an **SMTP server for outgoing messages**. Once configured,
-you can set the `X-Email` header to [send messages via e-mail](publish.md#e-mail-notifications) (e.g.
+To allow forwarding messages via e-mail, you can configure an **SMTP server for outgoing messages**. Once configured, 
+you can set the `X-Email` header to [send messages via e-mail](publish.md#e-mail-notifications) (e.g. 
 `curl -d "hi there" -H "X-Email: phil@example.com" ntfy.sh/mytopic`).
 
 !!! info
-    On ntfy.sh, anonymous email sending was disabled due to abuse. To use the email notification feature,
-    you must verify your email in the web app's [Account section](https://ntfy.sh/account).
+    On ntfy.sh, anonymous email sending was disabled due to abuse. To use the email notification feature, 
+    you must verify your email in the web app's [Account section](https://ntfy.sh/account). 
 
-As of today, only SMTP servers with PLAIN auth and STARTLS are supported. To enable e-mail sending, you must set the
+As of today, only SMTP servers with PLAIN or LOGIN auth and STARTTLS are supported. To enable e-mail sending, you must set the
 following settings:
 
 * `base-url` is the root URL for the ntfy server; this is needed for e-mail footer
 * `smtp-sender-addr` is the hostname:port of the SMTP server
 * `smtp-sender-user` and `smtp-sender-pass` are the username and password of the SMTP user
 * `smtp-sender-from` is the e-mail address of the sender
-* `smtp-sender-verify` is a flag that forces email recipient verification when enabled. If set to true,
+* `smtp-sender-verify` is a flag that forces email recipient verification when enabled. If set to true, 
   only verified email recipients can be used in the `X-Email` header.
 
-Here's an example config using [Amazon SES](https://aws.amazon.com/ses/) for outgoing mail (this is how it is
+Here's an example config using [Amazon SES](https://aws.amazon.com/ses/) for outgoing mail (this is how it is 
 configured for `ntfy.sh`):
 
 === "/etc/ntfy/server.yml"
@@ -1058,9 +1105,9 @@ Please also refer to the [rate limiting](#rate-limiting) settings below, specifi
 and `visitor-email-limit-burst`. Setting these conservatively is necessary to avoid abuse.
 
 ## E-mail publishing
-To allow publishing messages via e-mail, ntfy can run a lightweight **SMTP server for incoming messages**. Once configured,
-users can [send emails to a topic e-mail address](publish.md#e-mail-publishing) (e.g. `mytopic@ntfy.sh` or
-`myprefix-mytopic@ntfy.sh`) to publish messages to a topic. This is useful for e-mail based integrations such as for
+To allow publishing messages via e-mail, ntfy can run a lightweight **SMTP server for incoming messages**. Once configured, 
+users can [send emails to a topic e-mail address](publish.md#e-mail-publishing) (e.g. `mytopic@ntfy.sh` or 
+`myprefix-mytopic@ntfy.sh`) to publish messages to a topic. This is useful for e-mail based integrations such as for 
 statuspage.io (though these days most services also support webhooks and HTTP calls).
 
 To configure the SMTP server, you must at least set `smtp-server-listen` and `smtp-server-domain`:
@@ -1080,8 +1127,8 @@ Here's an example config (this is how it is configured for `ntfy.sh`):
     smtp-server-addr-prefix: "ntfy-"
     ```
 
-In addition to configuring the ntfy server, you have to create two DNS records (an [MX record](https://en.wikipedia.org/wiki/MX_record)
-and a corresponding A record), so incoming mail will find its way to your server. Here's an example of how `ntfy.sh` is
+In addition to configuring the ntfy server, you have to create two DNS records (an [MX record](https://en.wikipedia.org/wiki/MX_record) 
+and a corresponding A record), so incoming mail will find its way to your server. Here's an example of how `ntfy.sh` is 
 configured (in [Amazon Route 53](https://aws.amazon.com/route53/)):
 
 <figure markdown>
@@ -1089,7 +1136,7 @@ configured (in [Amazon Route 53](https://aws.amazon.com/route53/)):
   <figcaption>DNS records for incoming mail</figcaption>
 </figure>
 
-You can check if everything is working correctly by sending an email as raw SMTP via `nc`. Create a text file, e.g.
+You can check if everything is working correctly by sending an email as raw SMTP via `nc`. Create a text file, e.g. 
 `email.txt`
 
 ```
@@ -1104,7 +1151,7 @@ Hello from 🇩🇪
 .
 ```
 
-And then send the mail via `nc` like this. If you see any lines starting with `451`, those are errors from the
+And then send the mail via `nc` like this. If you see any lines starting with `451`, those are errors from the 
 ntfy server. Read them carefully.
 
 ```
@@ -1119,9 +1166,9 @@ $ cat email.txt | nc -N ntfy.sh 25
 As for the DNS setup, be sure to verify that `dig MX` and `dig A` are returning results similar to this:
 
 ```
-$ dig MX ntfy.sh +short
+$ dig MX ntfy.sh +short 
 10 mx1.ntfy.sh.
-$ dig A mx1.ntfy.sh +short
+$ dig A mx1.ntfy.sh +short 
 3.139.215.220
 ```
 
@@ -1155,14 +1202,14 @@ The body of the email will become the message of the notification.
     If you are running ntfy behind a proxy, you must set the `behind-proxy` flag. Otherwise, all visitors are
     [rate limited](#rate-limiting) as if they are one.
 
-It may be desirable to run ntfy behind a proxy (e.g. nginx, HAproxy or Apache), so you can provide TLS certificates
-using Let's Encrypt using certbot, or simply because you'd like to share the ports (80/443) with other services.
-Whatever your reasons may be, there are a few things to consider.
+It may be desirable to run ntfy behind a proxy (e.g. nginx, HAproxy or Apache), so you can provide TLS certificates 
+using Let's Encrypt using certbot, or simply because you'd like to share the ports (80/443) with other services. 
+Whatever your reasons may be, there are a few things to consider. 
 
 ### IP-based rate limiting
-If you are running ntfy behind a proxy, you should set the `behind-proxy` flag. This will instruct the
+If you are running ntfy behind a proxy, you should set the `behind-proxy` flag. This will instruct the 
 [rate limiting](#rate-limiting) logic to use the header configured in `proxy-forwarded-header` (default is `X-Forwarded-For`)
-as the primary identifier for a visitor, as opposed to the remote IP address.
+as the primary identifier for a visitor, as opposed to the remote IP address. 
 
 If the `behind-proxy` flag is not set, all visitors will be counted as one, because from the perspective of the
 ntfy server, they all share the proxy's IP address.
@@ -1174,15 +1221,15 @@ Relevant flags to consider:
 * `proxy-forwarded-header` is the header to use to identify visitors (default: `X-Forwarded-For`). It may be a single IP address (e.g. `1.2.3.4`),
   a comma-separated list of IP addresses (e.g. `1.2.3.4, 5.6.7.8`), or an [RFC 7239](https://datatracker.ietf.org/doc/html/rfc7239)-style
  header (e.g. `for=1.2.3.4;by=proxy.example.com, for=5.6.7.8`).
-* `proxy-trusted-hosts` is a comma-separated list of IP addresses, hosts or CIDRs that are removed from the forwarded header
+* `proxy-trusted-hosts` is a comma-separated list of IP addresses, hosts or CIDRs that are removed from the forwarded header 
   to determine the real IP address. This is only useful if there are multiple proxies involved that add themselves to
   the forwarded header (default: empty).
 * `visitor-prefix-bits-ipv4` is the number of bits of the IPv4 address to use for rate limiting (default is `32`, which is the entire
   IP address). In IPv4 environments, by default, a visitor's **full IPv4 address** is used as-is for rate limiting. This means that
   if someone publishes messages from multiple IP addresses, they will be counted as separate visitors. You can adjust this by setting the `visitor-prefix-bits-ipv4` config option. To group visitors in a /24 subnet and count them as one, for instance,
   set it to `24`. In that case, `1.2.3.4` and `1.2.3.99` are treated as the same visitor.
-* `visitor-prefix-bits-ipv6` is the number of bits of the IPv6 address to use for rate limiting (default is `64`, which is a /64 subnet).
-  In IPv6 environments, by default, a visitor's IP address is **truncated to the /64 subnet**, meaning that `2001:db8:25:86:1::1` and
+* `visitor-prefix-bits-ipv6` is the number of bits of the IPv6 address to use for rate limiting (default is `64`, which is a /64 subnet). 
+  In IPv6 environments, by default, a visitor's IP address is **truncated to the /64 subnet**, meaning that `2001:db8:25:86:1::1` and 
   `2001:db8:25:86:2::1` are treated as the same visitor. Use the `visitor-prefix-bits-ipv6` config option to adjust this behavior.
   See [IPv6 considerations](#ipv6-considerations) for more details.
 
@@ -1190,7 +1237,7 @@ Relevant flags to consider:
     ``` yaml
     # Tell ntfy to use "X-Forwarded-For" header to identify visitors for rate limiting
     #
-    # Example: If "X-Forwarded-For: 9.9.9.9, 1.2.3.4" is set,
+    # Example: If "X-Forwarded-For: 9.9.9.9, 1.2.3.4" is set, 
     #          the visitor IP will be 1.2.3.4 (right-most address).
     #
     behind-proxy: true
@@ -1200,7 +1247,7 @@ Relevant flags to consider:
     ``` yaml
     # Tell ntfy to use "X-Client-IP" header to identify visitors for rate limiting
     #
-    # Example: If "X-Client-IP: 9.9.9.9" is set,
+    # Example: If "X-Client-IP: 9.9.9.9" is set, 
     #          the visitor IP will be 9.9.9.9.
     #
     behind-proxy: true
@@ -1211,7 +1258,7 @@ Relevant flags to consider:
     ``` yaml
     # Tell ntfy to use "Forwarded" header (RFC 7239) to identify visitors for rate limiting
     #
-    # Example: If "Forwarded: for=1.2.3.4;by=proxy.example.com, for=9.9.9.9" is set,
+    # Example: If "Forwarded: for=1.2.3.4;by=proxy.example.com, for=9.9.9.9" is set, 
     #          the visitor IP will be 9.9.9.9.
     #
     behind-proxy: true
@@ -1223,7 +1270,7 @@ Relevant flags to consider:
     # Tell ntfy to use "X-Forwarded-For" header to identify visitors for rate limiting,
     # and to strip the IP addresses of the proxies 1.2.3.4 and 1.2.3.5
     #
-    # Example: If "X-Forwarded-For: 9.9.9.9, 1.2.3.4" is set,
+    # Example: If "X-Forwarded-For: 9.9.9.9, 1.2.3.4" is set, 
     #          the visitor IP will be 9.9.9.9 (right-most unknown address).
     #
     behind-proxy: true
@@ -1245,17 +1292,17 @@ Relevant flags to consider:
     ```
 
 ### TLS/SSL
-ntfy supports HTTPS/TLS by setting the `listen-https` [config option](#config-options). However, if you
+ntfy supports HTTPS/TLS by setting the `listen-https` [config option](#config-options). However, if you 
 are behind a proxy, it is recommended that TLS/SSL termination is done by the proxy itself (see below).
 
-I highly recommend using [certbot](https://certbot.eff.org/). I use it with the [dns-route53 plugin](https://certbot-dns-route53.readthedocs.io/en/stable/),
+I highly recommend using [certbot](https://certbot.eff.org/). I use it with the [dns-route53 plugin](https://certbot-dns-route53.readthedocs.io/en/stable/), 
 which lets you use [AWS Route 53](https://aws.amazon.com/route53/) as the challenge. That's much easier than using the
 HTTP challenge. I've found [this guide](https://nandovieira.com/using-lets-encrypt-in-development-with-nginx-and-aws-route53) to
 be incredibly helpful.
 
 ### nginx/Apache2/caddy
 For your convenience, here's a working config that'll help configure things behind a proxy. Be sure to **enable WebSockets**
-by forwarding the `Connection` and `Upgrade` headers accordingly.
+by forwarding the `Connection` and `Upgrade` headers accordingly. 
 
 In this example, ntfy runs on `:2586` and we proxy traffic to it. We also redirect HTTP to HTTPS for GET requests against a topic
 or the root domain:
@@ -1275,7 +1322,7 @@ or the root domain:
       server_name ntfy.sh;
 
       location / {
-        # Redirect HTTP to HTTPS, but only for GET topic addresses, since we want
+        # Redirect HTTP to HTTPS, but only for GET topic addresses, since we want 
         # it to work with curl without the annoying https:// prefix
         set $redirect_https "";
         if ($request_method = GET) {
@@ -1290,16 +1337,16 @@ or the root domain:
 
         proxy_pass http://127.0.0.1:2586;
         proxy_http_version 1.1;
-
+    
         proxy_buffering off;
         proxy_request_buffering off;
         proxy_redirect off;
-
+     
         proxy_set_header Host $http_host;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-
+    
         proxy_connect_timeout 3m;
         proxy_send_timeout 3m;
         proxy_read_timeout 3m;
@@ -1307,11 +1354,11 @@ or the root domain:
         client_max_body_size 0; # Stream request body to backend
       }
     }
-
+    
     server {
       listen 443 ssl http2;
       server_name ntfy.sh;
-
+    
       # See https://ssl-config.mozilla.org/#server=nginx&version=1.18.0&config=intermediate&openssl=1.1.1k&hsts=false&ocsp=false&guideline=5.6
       ssl_session_timeout 1d;
       ssl_session_cache shared:MozSSL:10m; # about 40000 sessions
@@ -1319,10 +1366,10 @@ or the root domain:
       ssl_protocols TLSv1.2 TLSv1.3;
       ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384;
       ssl_prefer_server_ciphers off;
-
+ 
       ssl_certificate /etc/letsencrypt/live/ntfy.sh/fullchain.pem;
       ssl_certificate_key /etc/letsencrypt/live/ntfy.sh/privkey.pem;
-
+    
       location / {
         proxy_pass http://127.0.0.1:2586;
         proxy_http_version 1.1;
@@ -1330,16 +1377,16 @@ or the root domain:
         proxy_buffering off;
         proxy_request_buffering off;
         proxy_redirect off;
-
+     
         proxy_set_header Host $http_host;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-
+    
         proxy_connect_timeout 3m;
         proxy_send_timeout 3m;
         proxy_read_timeout 3m;
-
+        
         client_max_body_size 0; # Stream request body to backend
       }
     }
@@ -1351,7 +1398,7 @@ or the root domain:
     #
     # This config requires the use of the -L flag in curl to redirect to HTTPS, and it keeps nginx output buffering
     # enabled. While recommended, I have had issues with that in the past.
-
+    
     server {
       listen 80;
       server_name ntfy.sh;
@@ -1374,11 +1421,11 @@ or the root domain:
         client_max_body_size 0; # Stream request body to backend
       }
     }
-
+    
     server {
       listen 443 ssl http2;
       server_name ntfy.sh;
-
+    
       # See https://ssl-config.mozilla.org/#server=nginx&version=1.18.0&config=intermediate&openssl=1.1.1k&hsts=false&ocsp=false&guideline=5.6
       ssl_session_timeout 1d;
       ssl_session_cache shared:MozSSL:10m; # about 40000 sessions
@@ -1386,10 +1433,10 @@ or the root domain:
       ssl_protocols TLSv1.2 TLSv1.3;
       ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384;
       ssl_prefer_server_ciphers off;
-
+    
       ssl_certificate /etc/letsencrypt/live/ntfy.sh/fullchain.pem;
       ssl_certificate_key /etc/letsencrypt/live/ntfy.sh/privkey.pem;
-
+    
       location / {
         proxy_pass http://127.0.0.1:2586;
         proxy_http_version 1.1;
@@ -1425,18 +1472,18 @@ or the root domain:
 
         # Higher than the max message size of 4096 bytes
         LimitRequestBody 102400
-
-        # Redirect HTTP to HTTPS, but only for GET topic addresses, since we want
+        
+        # Redirect HTTP to HTTPS, but only for GET topic addresses, since we want 
         # it to work with curl without the annoying https:// prefix (requires "a2enmod alias")
         <If "%{REQUEST_METHOD} == 'GET'">
             RedirectMatch permanent "^/([-_A-Za-z0-9]{0,64})$" "https://%{SERVER_NAME}/$1"
         </If>
 
     </VirtualHost>
-
+    
     <VirtualHost *:443>
         ServerName ntfy.sh
-
+        
         SSLEngine on
         SSLCertificateFile /etc/letsencrypt/live/ntfy.sh/fullchain.pem
         SSLCertificateKeyFile /etc/letsencrypt/live/ntfy.sh/privkey.pem
@@ -1450,9 +1497,9 @@ or the root domain:
         SetEnv proxy-nokeepalive 1
         SetEnv proxy-sendchunked 1
 
-        # Higher than the max message size of 4096 bytes
+        # Higher than the max message size of 4096 bytes 
         LimitRequestBody 102400
-
+	
     </VirtualHost>
     ```
 
@@ -1480,18 +1527,18 @@ or the root domain:
 
         # Higher than the max message size of 4096 bytes
         LimitRequestBody 102400
-
-        # Redirect HTTP to HTTPS, but only for GET topic addresses, since we want
+        
+        # Redirect HTTP to HTTPS, but only for GET topic addresses, since we want 
         # it to work with curl without the annoying https:// prefix (requires "a2enmod alias")
         <If "%{REQUEST_METHOD} == 'GET'">
             RedirectMatch permanent "^/([-_A-Za-z0-9]{0,64})$" "https://%{SERVER_NAME}/$1"
         </If>
 
     </VirtualHost>
-
+    
     <VirtualHost *:443>
         ServerName ntfy.sh
-
+        
         SSLEngine on
         SSLCertificateFile /etc/letsencrypt/live/ntfy.sh/fullchain.pem
         SSLCertificateKeyFile /etc/letsencrypt/live/ntfy.sh/privkey.pem
@@ -1512,9 +1559,9 @@ or the root domain:
         SetEnv proxy-nokeepalive 1
         SetEnv proxy-sendchunked 1
 
-        # Higher than the max message size of 4096 bytes
+        # Higher than the max message size of 4096 bytes 
         LimitRequestBody 102400
-
+	
     </VirtualHost>
     ```
 
@@ -1522,7 +1569,7 @@ or the root domain:
     ```
     # Note that this config is most certainly incomplete. Please help out and let me know what's missing
     # via the contact page (https://ntfy.sh/docs/contact/) or in a GitHub issue.
-    # Note: Caddy automatically handles both HTTP and WebSockets with reverse_proxy
+    # Note: Caddy automatically handles both HTTP and WebSockets with reverse_proxy 
 
     ntfy.sh, http://nfty.sh {
         reverse_proxy 127.0.0.1:2586
@@ -1537,13 +1584,13 @@ or the root domain:
         redir @httpget https://{host}{uri}
     }
     ```
-
+	
 === "ferron"
     ``` kdl
-    // /etc/ferron.kdl
+    // /etc/ferron.kdl	
     // Note that this config is most certainly incomplete. Please help out and let me know what's missing
     // via the contact page (https://ntfy.sh/docs/contact/) or in a GitHub issue.
-    // Note: Ferron automatically handles both HTTP and WebSockets with proxy
+    // Note: Ferron automatically handles both HTTP and WebSockets with proxy 
 
     ntfy.sh {
         auto_tls
@@ -1595,11 +1642,26 @@ Example:
 firebase-key-file: "/etc/ntfy/ntfy-sh-firebase-adminsdk-ahnce-9f4d6f14b5.json"
 ```
 
-## iOS instant notifications
-Unlike Android, iOS heavily restricts background processing, which sadly makes it impossible to implement instant
-push notifications without a central server.
+FCM limits how many messages a project can deliver to devices through topics, and this limit is not documented
+and cannot be raised (see [#2249](https://github.com/binwiederhier/ntfy/issues/2249)). If you hit it, you can set
+`experimental-firebase-limit` to limit the messages sent to Firebase for visitors without a paid tier. Each visitor and
+each topic get a token bucket: a burst, then one more message per refill duration. Messages over the limit are still
+published and delivered to all other subscribers, just not sent to Firebase. `defaults` means a burst of 5 per visitor,
+then 1 per minute, and a burst of 10 per topic, then 10 per hour. Values that are not set keep these defaults:
 
-To still support instant notifications on iOS through your self-hosted ntfy server, you have to forward so called `poll_request`
+```
+experimental-firebase-limit: "visitor-burst=5,visitor-refill=1m,topic-burst=10,topic-refill=6m"
+```
+
+!!! warning
+    This option is experimental and will go away in the future, once ntfy delivers to device tokens instead of FCM
+    topics (see [#2249](https://github.com/binwiederhier/ntfy/issues/2249)).
+
+## iOS instant notifications
+Unlike Android, iOS heavily restricts background processing, which sadly makes it impossible to implement instant 
+push notifications without a central server. 
+
+To still support instant notifications on iOS through your self-hosted ntfy server, you have to forward so called `poll_request` 
 messages to the main ntfy.sh server (or any upstream server that's APNS/Firebase connected, if you build your own iOS app),
 which will then forward it to Firebase/APNS.
 
@@ -1616,12 +1678,12 @@ the message ID of the original message, instructing the iOS app to poll this ser
 If `upstream-base-url` is not set, notifications will still eventually get to your device, but delivery can take hours,
 depending on the state of the phone. If you are using your phone, it shouldn't take more than 20-30 minutes though.
 
-In case you're curious, here's an example of the entire flow:
+In case you're curious, here's an example of the entire flow: 
 
 - In the iOS app, you subscribe to `https://ntfy.example.com/mytopic`
 - The app subscribes to the Firebase topic `6de73be8dfb7d69e...` (the SHA256 of the topic URL)
-- When you publish a message to `https://ntfy.example.com/mytopic`, your ntfy server will publish a
-  poll request to `https://ntfy.sh/6de73be8dfb7d69e...`. The request from your server to the upstream server
+- When you publish a message to `https://ntfy.example.com/mytopic`, your ntfy server will publish a 
+  poll request to `https://ntfy.sh/6de73be8dfb7d69e...`. The request from your server to the upstream server 
   contains only the message ID (in the `X-Poll-ID` header), and the SHA256 checksum of the topic URL (as upstream topic).
 - The ntfy.sh server publishes the poll request message to Firebase, which forwards it to APNS, which forwards it to your iOS device
 - Your iOS device receives the poll request, and fetches the actual message from your server, and then displays it
@@ -1633,13 +1695,13 @@ curl -X POST -H "X-Poll-ID: s4PdJozxM8na" https://ntfy.sh/6de73be8dfb7d69e32fb2c
 {"id":"4HsClFEuCIcs","time":1654087955,"event":"poll_request","topic":"6de73be8dfb7d69e32fb2c00c23fe7adbd8b5504406e3068c273aa24cef4055b","message":"New message","poll_id":"s4PdJozxM8na"}
 ```
 
-Note that the self-hosted server literally sends the message `New message` for every message, even if your message
-may be `Some other message`. This is so that if iOS cannot talk to the self-hosted server (in time, or at all),
+Note that the self-hosted server literally sends the message `New message` for every message, even if your message 
+may be `Some other message`. This is so that if iOS cannot talk to the self-hosted server (in time, or at all), 
 it'll show `New message` as a popup.
 
 ## Web Push
 [Web Push](https://developer.mozilla.org/en-US/docs/Web/API/Push_API) ([RFC8030](https://datatracker.ietf.org/doc/html/rfc8030))
-allows ntfy to receive push notifications, even when the ntfy web app (or even the browser, depending on the platform) is closed.
+allows ntfy to receive push notifications, even when the ntfy web app (or even the browser, depending on the platform) is closed. 
 When enabled, the user can enable **background notifications** for their topics in the web app under Settings. Once enabled by the
 user, ntfy will forward published messages to the push endpoint (browser-provided, e.g. fcm.googleapis.com), which will then
 forward it to the browser.
@@ -1695,7 +1757,7 @@ Changing your public/private keypair is **not recommended**. Browsers only allow
 if you change them the clients will not be able to subscribe via web push until the user manually clears the notification permission.
 
 ## Tiers
-ntfy supports associating users to pre-defined tiers. Tiers can be used to grant users higher limits, such as
+ntfy supports associating users to pre-defined tiers. Tiers can be used to grant users higher limits, such as 
 daily message limits, attachment size, or make it possible for users to reserve topics. If [payments are enabled](#payments),
 tiers can be paid or unpaid, and users can upgrade/downgrade between them. If payments are disabled, then the only way
 to switch between tiers is with the `ntfy user change-tier` command (see [users and roles](#users-and-roles)).
@@ -1732,7 +1794,7 @@ ntfy tier add \
 
 ## Payments
 ntfy supports paid [tiers](#tiers) via [Stripe](https://stripe.com/) as a payment provider. If payments are enabled,
-users can register, login and switch plans in the web app. The web app will behave slightly differently if payments
+users can register, login and switch plans in the web app. The web app will behave slightly differently if payments 
 are enabled (e.g. showing an upgrade banner, or "ntfy Pro" tags).
 
 !!! info
@@ -1740,7 +1802,7 @@ are enabled (e.g. showing an upgrade banner, or "ntfy Pro" tags).
     cases.
 
 To enable payments, sign up with [Stripe](https://stripe.com/), set the `stripe-secret-key` and `stripe-webhook-key`
-config options:
+config options: 
 
 * `stripe-secret-key` is the key used for the Stripe API communication. Setting this values
    enables payments in the ntfy web app (e.g. Upgrade dialog). See [API keys](https://dashboard.stripe.com/apikeys).
@@ -1750,7 +1812,7 @@ config options:
    out with billing questions. If unset, nothing will be displayed.
 
 In addition to setting these two options, you also need to define a [Stripe webhook](https://dashboard.stripe.com/webhooks)
-for the `customer.subscription.updated` and `customer.subscription.deleted` event, which points
+for the `customer.subscription.updated` and `customer.subscription.deleted` event, which points 
 to `https://ntfy.example.com/v1/account/billing/webhook`.
 
 Here's an example:
@@ -1771,7 +1833,7 @@ are the easiest), and then configure the following options:
 
 * `twilio-account` is the Twilio account SID, e.g. AC12345beefbeef67890beefbeef122586
 * `twilio-auth-token` is the Twilio auth token, e.g. affebeef258625862586258625862586
-* `twilio-phone-number` is the outgoing phone number you purchased, e.g. +18775132586
+* `twilio-phone-number` is the outgoing phone number you purchased, e.g. +18775132586 
 * `twilio-verify-service` is the Twilio Verify service SID, e.g. VA12345beefbeef67890beefbeef122586
 * `twilio-call-format` is the custom Twilio markup ([TwiML](https://www.twilio.com/docs/voice/twiml)) to use for phone calls (optional)
 
@@ -1857,25 +1919,40 @@ There are a few message limits that you can configure:
 
 * `message-size-limit` defines the max size of a message body. Please note message sizes >4K are **not recommended,
    and largely untested**. The Android/iOS and other clients may not work, or work properly. If FCM and/or APNS is used,
-   the limit should stay 4K, because their limits are around that size. If you increase this size limit regardless,
+   the limit should stay 4K, because their limits are around that size. If you increase this size limit regardless, 
    FCM and APNS will NOT work for large messages.
 * `message-delay-limit` defines the max delay of a message when using the "Delay" header and [scheduled delivery](publish.md#scheduled-delivery).
 
 ## Rate limiting
 !!! info
-    Be aware that if you are running ntfy behind a proxy, you must set the `behind-proxy` flag.
+    Be aware that if you are running ntfy behind a proxy, you must set the `behind-proxy` flag. 
     Otherwise, all visitors are rate limited as if they are one.
 
 By default, ntfy runs without authentication, so it is vitally important that we protect the server from abuse or overload.
 There are various limits and rate limits in place that you can use to configure the server:
 
 * **Global limit**: A global limit applies across all visitors (IPs, clients, users)
-* **Visitor limit**: A visitor limit only applies to a certain visitor. A **visitor** is identified by its IP address
-  (or the `X-Forwarded-For` header if `behind-proxy` is set). All config options that start with the word `visitor` apply
+* **Visitor limit**: A visitor limit only applies to a certain visitor. A **visitor** is identified by its IP address 
+  (or the `X-Forwarded-For` header if `behind-proxy` is set). All config options that start with the word `visitor` apply 
   only on a per-visitor basis.
 
 During normal usage, you shouldn't encounter these limits at all, and even if you burst a few requests or emails
 (e.g. when you reconnect after a connection drop), it shouldn't have any effect.
+
+When a rate limit is hit, the server responds with HTTP 429 (Too Many Requests). If the server knows when the request
+would be allowed again, the response carries a `Retry-After` header with the number of seconds to wait: until the
+visitor's bucket has refilled enough (e.g. for the request, e-mail or topic creation limits), or until the visitor's
+day is over for a daily limit (e.g. messages, e-mails, phone calls or attachment bandwidth). Limits without a known
+wait, such as the subscription limit or the global topic limit, do not send the header.
+
+Publish responses, and every 429 caused by one of these limits, also carry the `RateLimit-Policy` and `RateLimit` headers of the IETF draft
+[RateLimit header fields for HTTP](https://datatracker.ietf.org/doc/draft-ietf-httpapi-ratelimit-headers/)
+(draft-ietf-httpapi-ratelimit-headers-11), so clients can slow down before they hit a limit. There is one policy for the
+request limit (`q` is the burst, `r` the requests left, `t` the seconds until the next request is refilled) and one for
+the daily message limit (`q` is the daily limit, `r` the messages left today, `t` the seconds until the visitor's day is
+over), e.g. `RateLimit-Policy: "messages";q=250;w=86400` and `RateLimit: "messages";r=249;t=3600`. Exempt visitors (see
+`visitor-request-limit-exempt-hosts`) and unlimited limits do not get a policy. With multiple ntfy nodes, the remaining
+daily messages are the answering node's view, which may lag the others' by a few seconds.
 
 ### General limits
 Let's do the easy limits first:
@@ -1887,42 +1964,53 @@ Let's do the easy limits first:
 In addition to the limits above, there is a requests/second limit per visitor for all sensitive GET/PUT/POST requests.
 This limit uses a [token bucket](https://en.wikipedia.org/wiki/Token_bucket) (using Go's [rate package](https://pkg.go.dev/golang.org/x/time/rate)):
 
-Each visitor has a bucket of 60 requests they can fire against the server (defined by `visitor-request-limit-burst`).
+Each visitor has a bucket of 60 requests they can fire against the server (defined by `visitor-request-limit-burst`). 
 After the 60, new requests will encounter a `429 Too Many Requests` response. The visitor request bucket is refilled at a rate of one
 request every 5s (defined by `visitor-request-limit-replenish`)
 
 * `visitor-request-limit-burst` is the initial bucket of requests each visitor has. This defaults to 60.
 * `visitor-request-limit-replenish` is the rate at which the bucket is refilled (one request per x). Defaults to 5s.
-* `visitor-request-limit-exempt-hosts` is a comma-separated list of hostnames and IPs to be exempt from request rate
+* `visitor-request-limit-exempt-hosts` is a comma-separated list of hostnames and IPs to be exempt from request rate 
   limiting; hostnames are resolved at the time the server is started. Defaults to an empty list.
 
 ### Message limits
-By default, the number of messages a visitor can send is governed entirely by the [request limit](#request-limits).
+By default, the number of messages a visitor can send is governed entirely by the [request limit](#request-limits). 
 For instance, if the request limit allows for 15,000 requests per day, and all of those requests are POST/PUT requests
 to publish messages, then that is the daily message limit.
 
-To limit the number of daily messages per visitor, you can set `visitor-message-daily-limit`. This defines the number
-of messages a visitor can send in a day. This counter is reset every day at midnight (UTC).
+To limit the number of daily messages per visitor, you can set `visitor-message-daily-limit`. This defines the number 
+of messages a visitor can send in a day. The day is a rolling 24-hour period per visitor, not the calendar day; the
+account page shows when the counts reset next.
+
+!!! info
+    The servers sharing a database must keep their clocks in sync (e.g. with `systemd-timesyncd` or `chrony`, which most
+    distributions enable by default). The 24-hour periods and the shared counts are based on each server's own clock; a
+    difference of a second or two is harmless, but servers whose clocks drift apart by more than a few seconds may miss
+    each other's counts.
 
 ### Attachment limits
-Aside from the global file size and total attachment cache limits (see [above](#attachments)), there are two relevant
+Aside from the global file size and total attachment cache limits (see [above](#attachments)), there are two relevant 
 per-visitor limits:
 
 * `visitor-attachment-total-size-limit` is the total storage limit used for attachments per visitor. It defaults to 100M.
-  The per-visitor storage is automatically decreased as attachments expire. External attachments (attached via `X-Attach`,
-  see [publishing docs](publish.md#attachments)) do not count here.
+  The per-visitor storage is automatically decreased as attachments expire. External attachments (attached via `X-Attach`, 
+  see [publishing docs](publish.md#attachments)) do not count here. 
 * `visitor-attachment-daily-bandwidth-limit` is the total daily bandwidth limit per visitor. It covers attachment
   downloads/uploads, and messages replayed from the message cache by poll requests (a poll without a `since` cursor
-  returns a topic's entire cache, so a busy topic can be re-read for many times its own size),
+  returns a topic's entire cache, so a busy topic can be re-read for many times its own size), 
   including PUT and GET requests. This is to protect your precious bandwidth from abuse, since egress costs money in
   most cloud providers. This defaults to 500M.
 
 ### E-mail limits
-Similarly to the request limit, there is also an e-mail limit (only relevant if [e-mail notifications](#e-mail-notifications)
+Similarly to the request limit, there is also an e-mail limit (only relevant if [e-mail notifications](#e-mail-notifications) 
 are enabled):
 
 * `visitor-email-limit-burst` is the initial bucket of emails each visitor has. This defaults to 16.
 * `visitor-email-limit-replenish` is the rate at which the bucket is refilled (one email per x). Defaults to 1h.
+
+Visitors without a tier can send at most 24h / `visitor-email-limit-replenish` e-mails per day (24 by default), a daily
+limit that, like the message limit, survives restarts and is shared between servers if a user database is configured.
+If `visitor-email-limit-replenish` is longer than a day, there is no daily limit, only the bucket.
 
 ### Topic creation limits
 To mitigate topic-enumeration / squatting attacks (where a single source pokes thousands of guessable
@@ -1936,11 +2024,11 @@ a token; only first-time insertions do.
   Defaults to 1m.
 
 ### Firebase limits
-If [Firebase is configured](#firebase-fcm), all messages are also published to a Firebase topic (unless `Firebase: no`
+If [Firebase is configured](#firebase-fcm), all messages are also published to a Firebase topic (unless `Firebase: no` 
 is set). Firebase enforces [its own limits](https://firebase.google.com/docs/cloud-messaging/concept-options#topics_throttling)
-on how many messages can be published. Unfortunately these limits are a little vague and can change depending on the time
-of day. In practice, I have only ever observed `429 Quota exceeded` responses from Firebase if **too many messages are published to
-the same topic**.
+on how many messages can be published. Unfortunately these limits are a little vague and can change depending on the time 
+of day. In practice, I have only ever observed `429 Quota exceeded` responses from Firebase if **too many messages are published to 
+the same topic**. 
 
 In ntfy, if Firebase responds with a 429 after publishing to a topic, the visitor (= IP address) who published the message
 is **banned from publishing to Firebase for 10 minutes** (not configurable). Because publishing to Firebase happens asynchronously,
@@ -1969,16 +2057,24 @@ By default, ntfy puts almost all rate limits on the message publisher, e.g. numb
 size are all based on the visitor who publishes a message. **Subscriber-based rate limiting is a way to use the rate limits
 of a topic's subscriber, instead of the limits of the publisher.**
 
-If subscriber-based rate limiting is enabled, **messages published on UnifiedPush topics** (topics starting with `up`, e.g. `up123456789012`)
-will be counted towards the "rate visitor" of the topic. A "rate visitor" is the first subscriber to the topic.
+If subscriber-based rate limiting is enabled, **messages published on UnifiedPush topics** (topics starting with `up`, e.g. `up123456789012`) 
+will be counted towards the "rate visitor" of the topic. A "rate visitor" is the first subscriber to the topic. 
 
 Once enabled, a client subscribing to UnifiedPush topics via HTTP stream, or websockets, will be automatically registered as
 a "rate visitor", i.e. the visitor whose rate limits will be used when publishing on this topic. Note that setting the rate visitor
 requires **read-write permission** on the topic.
 
 If this setting is enabled, publishing to UnifiedPush topics will lead to an `HTTP 507 Insufficient Storage`
-response if no "rate visitor" has been previously registered. This is to avoid burning the publisher's
+response if no "rate visitor" has been previously registered. This is to avoid burning the publisher's 
 `visitor-message-daily-limit`.
+
+The rate visitor stays registered while the subscriber keeps a stream open, and for 24 hours after it was last seen
+(subscribe, poll, or a stream that closed). Messages are counted against the subscriber's account if it has a tier at
+the time of publishing, and against its IP address otherwise. If the topic has had no subscriber for 4 days, publishing
+a UnifiedPush message to it leads to an `HTTP 410 Gone` response instead (error code 41002), which tells app servers
+such as Mastodon to remove the subscription; a Matrix push gateway request to such a topic gets its pushkey rejected.
+With a user database (`auth-file` or `database-url`), the rate visitors are stored there, so they survive a restart,
+and with PostgreSQL all servers know them.
 
 To enable subscriber-based rate limiting, set `visitor-subscriber-rate-limiting: true`.
 
@@ -1997,7 +2093,7 @@ Depending on *how you run it*, here are a few limits that are relevant:
 ### Message cache
 By default, the [message cache](#message-cache) (defined by `cache-file`) uses the SQLite default settings, which means it
 syncs to disk on every write. For personal servers, this is perfectly adequate. For larger installations, such as ntfy.sh,
-the [write-ahead log (WAL)](https://sqlite.org/wal.html) should be enabled, and the sync mode should be adjusted.
+the [write-ahead log (WAL)](https://sqlite.org/wal.html) should be enabled, and the sync mode should be adjusted. 
 See [this article](https://phiresky.github.io/blog/2020/sqlite-performance-tuning/) for details.
 
 In addition to that, for very high load servers (such as ntfy.sh), it may be beneficial to write messages to the cache
@@ -2069,7 +2165,7 @@ If you put stuff on the Internet, bad actors will try to break them or break in.
 and nginx's [ngx_http_limit_req_module module](http://nginx.org/en/docs/http/ngx_http_limit_req_module.html) can be used
 to ban client IPs if they misbehave. This is on top of the [rate limiting](#rate-limiting) inside the ntfy server.
 
-Here's an example for how ntfy.sh is configured, following the instructions from two tutorials ([here](https://easyengine.io/tutorials/nginx/fail2ban/)
+Here's an example for how ntfy.sh is configured, following the instructions from two tutorials ([here](https://easyengine.io/tutorials/nginx/fail2ban/) 
 and [here](https://easyengine.io/tutorials/nginx/block-wp-login-php-bruteforce-attack/)):
 
 === "/etc/nginx/nginx.conf"
@@ -2102,7 +2198,7 @@ and [here](https://easyengine.io/tutorials/nginx/block-wp-login-php-bruteforce-a
       location / {
         limit_req zone=one burst=1000 nodelay;
       }
-    }
+    }    
     ```
 
 === "/etc/fail2ban/filter.d/nginx-req-limit.conf"
@@ -2148,7 +2244,8 @@ every line is already a confirmed offender, the fail2ban jail can ban on first s
 - `ban-weights` assigns a strike weight per matcher key, formatted as `KEY:WEIGHT`. A key is an exact
   ntfy error code (`42909`), a code family (`429*`, `403*`, `4*`), a bare HTTP status (`403`, short for
   `403*`), or `*`. The longest matching key wins. A weight of `0` exempts a code entirely (it never
-  counts toward a ban), useful to spare a specific code from a `*` catch-all. Heavier weights ban faster. If you do not
+  counts toward a ban), useful to spare a specific code from a `*` catch-all. Heavier weights ban faster;
+  weights may be fractional down to `0.001` (e.g. `0.05`: 20 rejections make one strike). If you do not
   include a `*` rule, any code that matches nothing defaults to weight `1` (i.e. it can be banned);
   set `*:0` to exempt everything that is not explicitly weighted.
 
@@ -2164,10 +2261,8 @@ Each line in `ban-file` has the format `<RFC3339-timestamp> <ip> <prefix> <http-
 ```
 
 `<prefix>` is `<ip>` masked to the rate-limiting prefix (`visitor-prefix-bits-ipv4`/`-ipv6`) -- the
-same unit ntfy rate-limits by. Have the fail2ban filter capture `<prefix>` with the `<SUBNET>` token
-(available in fail2ban 0.11.2 and newer), so the firewall action bans the same prefix that ntfy
-accounts and throttles as one unit. The standard `iptables-multiport` action passes this value to
-iptables as the source (`-s`), which accepts CIDR prefixes:
+same unit ntfy rate-limits by. Have the fail2ban filter capture the bare `<ip>` (the action then
+applies the prefix):
 
 === "server.yml"
     ```yaml
@@ -2175,14 +2270,16 @@ iptables as the source (`-s`), which accepts CIDR prefixes:
     ban-window: "10m"
     ban-threshold: 100
     ban-weights:
-      - "42909:10"   # too many auth failures -> brute force, ban fast
+      - "42909:2"      # too many auth failures -> brute force, ban at half the threshold
+      - "50701:0.05"   # UnifiedPush push without a subscriber -> app servers with many offline phones
+      - "41002:0.05"   # UnifiedPush topic abandoned (410 Gone) -> the same app servers
       # everything else 4xx/5xx defaults to weight 1
     ```
 
 === "/etc/fail2ban/filter.d/ntfy-ban.conf"
     ```
     [Definition]
-    failregex = ^\S+ \S+ <SUBNET> \d+ \d+$
+    failregex = ^\S+ <HOST> \S+ \d+ \d+$
     datepattern = ^%%Y-%%m-%%dT%%H:%%M:%%S
     ignoreregex =
     ```
@@ -2215,12 +2312,154 @@ ntfy fully supports IPv6, though there are a few things to keep in mind.
     The official ntfy.sh server supports IPv6. Check out ntfy.sh's [Ansible repository](https://github.com/binwiederhier/ntfy-ansible) for examples of how to
     configure [ntfy](https://github.com/binwiederhier/ntfy-ansible/tree/main/roles/ntfy), [nginx](https://github.com/binwiederhier/ntfy-ansible/tree/main/roles/nginx) and [fail2ban](https://github.com/binwiederhier/ntfy-ansible/tree/main/roles/fail2ban).
 
+## Clustering (experimental)
+!!! warning
+    Clustering is **experimental and not ready for production**. Options, behavior and the database tables it uses may
+    still change between releases.
+
+ntfy can run as several nodes sharing one PostgreSQL database, so that a message published on one node reaches
+subscribers on all of them. It requires **PostgreSQL** as the database backend (`database-url`, see
+[database options](#database-options)); the shared database holds all durable state (messages, users, web push) plus
+the tables the nodes coordinate through. If you use [attachments](#attachments), the nodes also need shared attachment
+storage, since a node's local cache directory cannot serve files uploaded via another node.
+
+Clustering is enabled by setting `experimental-cluster-listen`. Nodes find each other through the shared database and
+forward published messages to each other over a private HTTP listener. Every node also reads new messages from the
+database and delivers those its subscribers have not had yet, so a message a peer failed to forward still arrives, a
+little later. Scheduled (delayed) messages are claimed by one node, so each is sent once, and jobs that must run only
+once (pruning, web push expiry warnings, the published-messages total) run on the cluster leader only.
+
+Example config for a node (all nodes are identical except `experimental-cluster-node-id`, `experimental-cluster-listen`
+and `experimental-cluster-advertise-url`):
+
+``` yaml
+base-url: "https://ntfy.example.com"
+database-url: "postgres://user:pass@dbhost:5432/ntfy"
+
+experimental-cluster-node-id: "node-1"                       # stable identity, e.g. the hostname
+experimental-cluster-listen: "10.0.0.5:2587"                 # private network interface
+experimental-cluster-advertise-url: "http://10.0.0.5:2587"   # how the other nodes reach this one
+experimental-cluster-secret: "long-random-shared-secret"     # must match on all nodes
+experimental-cluster-role: "active"                          # or "passive", see below
+```
+
+A few important notes:
+
+* **The cluster listener must not be publicly reachable.** It accepts messages from anyone with the shared secret, so
+  bind it to a private network interface. Every node must reach every other node's listener: a firewall that drops the
+  cluster port in one direction delays all messages that way to the database read (see [cluster status](#cluster-status)).
+* `experimental-cluster-node-id` must be **stable across restarts** (use the hostname).
+* **Active and passive nodes:** an `active` node serves clients behind the load balancer and can become the leader. A
+  `passive` node never leads and never becomes ready, so it stays out of the load balancer; use it for test clients
+  only, since while it is cut off from the database, its clients can miss messages published elsewhere.
+* **Health checks:** point your load balancer at `/v1/ready`, not `/v1/health` (see [Health checks](#health-checks)).
+* **Draining on shutdown:** when an active node gets `SIGTERM` (e.g. `systemctl restart ntfy` during a deploy) and
+  another active node is up, it moves its clients to the other nodes gradually before it exits, so a restart does not
+  cause a reconnect storm. See [draining on shutdown](#draining-on-shutdown).
+* **Limits are shared.** Daily quotas (messages, emails, calls) are counted in the database. The rate limits (requests,
+  failed logins, signups, topic creation, emails, attachment bandwidth) are exchanged between the nodes every second,
+  so a visitor spreading requests across N nodes gets its limits once, give or take one burst per node in the first
+  second. A node that restarts takes the rate limits over from the other nodes before it serves; only if all nodes
+  restart at once do they start over. The number of open subscriptions is limited per node. Access changes (e.g. a
+  revoked token) reach the other nodes when their access cache reloads.
+* Messages published with `cache: no` are not in the database, so for those, delivery across nodes is best effort.
+
+### Draining on shutdown
+Restarting a node drops all of its subscriber connections at once, and all of its clients reconnect to the other nodes
+in one burst. To avoid that, an active node that gets `SIGTERM` while another active node is up **drains** before it
+exits, moving its clients to the other nodes gradually, and without failed requests:
+
+1. **Withdrawing** (`experimental-cluster-drain-delay`, default 15 seconds): `/v1/ready` fails at once, so your load
+   balancer stops sending the node new requests, but the node still serves everything, so requests already on their
+   way succeed. In the cluster, the node acts as passive from now on: another node takes over the leader's jobs, and
+   it sends no scheduled (delayed) messages.
+2. **Read-only** (`experimental-cluster-drain-duration`, default 1 minute): new subscriptions and publishes get HTTP
+   503 (incoming email gets a temporary SMTP error, so mail servers retry), and the open subscriber connections are
+   closed evenly over the duration (all at once with `0`). The clients reconnect, through the load balancer, to the
+   other nodes, and catch up on what they missed. Once no connections are left, the node exits.
+
+| | Active | Passive | Draining: withdrawing | Draining: read-only |
+|---|---|---|---|---|
+| `/v1/ready` | 200 | 503 | 503, `"role": "passive", "draining": true` | 503, `"role": "passive", "draining": true` |
+| New subscriptions (streams, WebSockets) | accepted | accepted | accepted | 503 |
+| Open subscriber connections | kept | kept | kept | closed gradually |
+| Polls (`poll=1`) | served | served | served | served |
+| Publishes (HTTP and email) | served | served | served | rejected (503, SMTP 451) |
+| Leads the cluster's jobs, sends delayed messages | may | never | never | never |
+
+Your load balancer should stop routing to a node once its `/v1/ready` fails, and your service manager must wait for
+both phases (e.g. systemd's `TimeoutStopSec`, default 90 seconds). A passive node, and the last active node, exit at
+once.
+
+### Cluster status
+`/v1/health` only covers a node's own database heartbeat. A link between two nodes that works in one direction only,
+e.g. because a firewall drops the cluster port one way, keeps both nodes healthy while messages published on one of them
+reach the other only late, through the database. To see each node's view of its peers, run `ntfy cluster status` on the
+node. It reads `experimental-cluster-listen` and `experimental-cluster-secret` from the server config, and lists the
+node itself (its role, and whether it leads), then per peer the message batches sent there and received from there:
+
+```
+$ ntfy cluster status
+NODE                    ROLE     LIVE  HEARTBEAT  SENT OK  FAILED  QUEUED  DROPPED  LAST SENT  RECEIVED  LAST RECEIVED
+nyc3-app-2 (this node)  passive  yes   -          -        -       -       -        -          -         -
+nyc3-app-1              active   yes   2s ago     0        219     0       0        never      5120      1s ago
+
+Problems:
+  nyc3-app-1: no batch accepted, 219 failed; last error 10s ago: Post "http://10.108.0.2:2587/v1/cluster/message": context deadline exceeded
+```
+
+`ntfy cluster status --all` also fetches every live peer's view and lists each link between the nodes once, with what
+the sender sent next to what the receiver received, so a one-way link shows from either node:
+
+```
+$ ntfy cluster status --all
+NODE        ROLE     LEADER  HEALTHY
+nyc3-app-1  active   yes     yes
+nyc3-app-2  passive  no      yes
+
+LINK                      SENT OK  FAILED  LAST SENT  RECEIVED  LAST RECEIVED
+nyc3-app-1 -> nyc3-app-2  5120     0       1s ago     5120      1s ago
+nyc3-app-2 -> nyc3-app-1  0        219     never      0         never
+
+Problems:
+  nyc3-app-2 -> nyc3-app-1: no batch accepted, 219 failed; last error 10s ago: context deadline exceeded
+```
+
+A peer that left the registry is listed as not live with when it was last seen, and is forgotten after 24 hours.
+`ntfy cluster status --json` prints the same as JSON. It is served on the cluster listener at `/v1/cluster/status`,
+authenticated with the cluster secret in the `X-Cluster-Secret` header. With [metrics](#monitoring) enabled, the same
+counters are exported per peer: `ntfy_cluster_peer_batches_sent_total{peer,result}` (`result` is `ok` or `error`),
+`ntfy_cluster_peer_batches_received_total{peer}`, and `ntfy_cluster_peer_last_send_success_timestamp_seconds{peer}`. A
+peer's series start at zero when it is first seen (a last-success time of 0 means never) and are removed once it has
+been gone for 24 hours. To alert on a broken link, look at failures rather than at the last-success time, since a node
+with nothing to send never succeeds either:
+
+```
+increase(ntfy_cluster_peer_batches_sent_total{result="error"}[5m]) > 0
+  unless increase(ntfy_cluster_peer_batches_sent_total{result="ok"}[5m]) > 0
+```
+
 ## Health checks
 A preliminary health check API endpoint is exposed at `/v1/health`. The endpoint returns a `json` response in the format shown below.
 If a non-200 HTTP status code is returned or if the returned `healthy` field is `false` the ntfy service should be considered as unhealthy.
 
 ```json
-{"healthy":true}
+{"healthy":true,"role":"active"}
+```
+
+Without clustering, the server is healthy whenever it answers; the endpoint does not check the database. With clustering
+(experimental, see [Clustering](#clustering-experimental)), it is unhealthy while its cluster heartbeat, a database write every
+few seconds, has failed for 30 seconds.
+
+For load balancers, use `/v1/ready` instead: it returns 200 only if the server should receive clients. Without
+clustering that is always the case. With clustering, a passive node is never ready, and an unhealthy active node is not ready
+while another active node can take its clients. The only active node stays ready even when it is unhealthy, since there is
+nowhere better for its clients. A node [draining](#draining-on-shutdown) before a shutdown is not ready either: it acts
+as passive, and says so:
+
+```json
+{"ready":true,"role":"active"}
+{"ready":false,"role":"passive","draining":true}
 ```
 
 See [Installation for Docker](install.md#docker) for an example of how this could be used in a `docker-compose` environment.
@@ -2266,7 +2505,7 @@ Here's an example Grafana dashboard built from the metrics (see [Grafana JSON on
 </figure>
 
 ## Profiling
-ntfy can expose Go's [net/http/pprof](https://pkg.go.dev/net/http/pprof) endpoints to support profiling of the ntfy server.
+ntfy can expose Go's [net/http/pprof](https://pkg.go.dev/net/http/pprof) endpoints to support profiling of the ntfy server. 
 If enabled, ntfy will listen on a dedicated listen IP/port, which can be accessed via the web browser on `http://<ip>:<port>/debug/pprof/`.
 This can be helpful to expose bottlenecks, and visualize call flows. To enable, simply set the `profile-listen-http` config option.
 
@@ -2296,13 +2535,13 @@ log-format: json
 log-file: /var/log/ntfy.log
 ```
 
-**Temporary debugging:**
+**Temporary debugging:**   
 If something's not working right, you can debug/trace through what the ntfy server is doing by setting the `log-level`
 to `debug` or `trace`. The `debug` setting will output information about each published message, but not the message
 contents. The `trace` setting will also print the message contents.
 
-Alternatively, you can set `log-level-overrides` for only certain fields, such as a visitor's IP address (`visitor_ip`),
-a username (`user_name`), or a tag (`tag`). There are dozens of fields you can use to override log levels. To learn what
+Alternatively, you can set `log-level-overrides` for only certain fields, such as a visitor's IP address (`visitor_ip`), 
+a username (`user_name`), or a tag (`tag`). There are dozens of fields you can use to override log levels. To learn what 
 they are, either turn the log-level to `trace` and observe, or reference the [source code](https://github.com/binwiederhier/ntfy).
 
 Here's an example that will output only `info` log events, except when they match either of the defined overrides:
@@ -2315,11 +2554,11 @@ log-level-overrides:
 ```
 
 !!! warning
-    The `debug` and `trace` log levels are very verbose, and using `log-level-overrides` has a
+    The `debug` and `trace` log levels are very verbose, and using `log-level-overrides` has a 
     performance penalty. Only use it for temporary debugging.
 
-You can also hot-reload the `log-level` and `log-level-overrides` by sending the `SIGHUP` signal to the process after
-editing the `server.yml` file. You can do so by calling `systemctl reload ntfy` (if ntfy is running inside systemd),
+You can also hot-reload the `log-level` and `log-level-overrides` by sending the `SIGHUP` signal to the process after 
+editing the `server.yml` file. You can do so by calling `systemctl reload ntfy` (if ntfy is running inside systemd), 
 or by calling `kill -HUP $(pidof ntfy)`. If successful, you'll see something like this:
 
 ```
@@ -2335,22 +2574,32 @@ CLI option (e.g. `--listen-http :80`. Here's a list of all available options. Al
 variable before running the `ntfy` command (e.g. `export NTFY_LISTEN_HTTP=:80`).
 
 !!! info
-    All config options can also be defined in the `server.yml` file using underscores instead of dashes, e.g.
-    `cache_duration` and `cache-duration` are both supported. This is to support stricter YAML parsers that do
+    All config options can also be defined in the `server.yml` file using underscores instead of dashes, e.g. 
+    `cache_duration` and `cache-duration` are both supported. This is to support stricter YAML parsers that do 
     not support dashes.
 
 | Config option                              | Env variable                                    | Format                                              | Default           | Description                                                                                                                                                                                                                             |
 |--------------------------------------------|-------------------------------------------------|-----------------------------------------------------|-------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `base-url`                                 | `NTFY_BASE_URL`                                 | *URL*                                               | -                 | Public facing base URL of the service (e.g. `https://ntfy.sh`)                                                                                                                                                                          |
-| `listen-http`                              | `NTFY_LISTEN_HTTP`                              | `[host]:port`                                       | `:80`             | Listen address for the HTTP web server                                                                                                                                                                                                  |
+| `listen-http`                              | `NTFY_LISTEN_HTTP`                              | `[host]:port`                                       | `:80`             | Listen address for the HTTP web server; several comma-separated addresses are allowed                                                                                                                                                   |
 | `listen-https`                             | `NTFY_LISTEN_HTTPS`                             | `[host]:port`                                       | -                 | Listen address for the HTTPS web server. If set, you also need to set `key-file` and `cert-file`.                                                                                                                                       |
 | `listen-unix`                              | `NTFY_LISTEN_UNIX`                              | *filename*                                          | -                 | Path to a Unix socket to listen on                                                                                                                                                                                                      |
 | `listen-unix-mode`                         | `NTFY_LISTEN_UNIX_MODE`                         | *file mode*                                         | *system default*  | File mode of the Unix socket, e.g. 0700 or 0777                                                                                                                                                                                         |
+| `experimental-listen-admin-unix`           | `NTFY_EXPERIMENTAL_LISTEN_ADMIN_UNIX`           | *filename*                                          | -                 | Experimental. Path of the local [admin socket](#admin-socket), e.g. `/run/ntfy/admin.sock`; off if empty or `"-"`. Only opened if auth is configured; not available on Windows |
 | `key-file`                                 | `NTFY_KEY_FILE`                                 | *filename*                                          | -                 | HTTPS/TLS private key file, only used if `listen-https` is set.                                                                                                                                                                         |
 | `cert-file`                                | `NTFY_CERT_FILE`                                | *filename*                                          | -                 | HTTPS/TLS certificate file, only used if `listen-https` is set.                                                                                                                                                                         |
 | `firebase-key-file`                        | `NTFY_FIREBASE_KEY_FILE`                        | *filename*                                          | -                 | If set, also publish messages to a Firebase Cloud Messaging (FCM) topic for your app. This is optional and only required to save battery when using the Android app. See [Firebase (FCM)](#firebase-fcm).                               |
+| `experimental-firebase-limit`              | `NTFY_EXPERIMENTAL_FIREBASE_LIMIT`              | *string*, e.g. `defaults`                           | -                 | If set, limit the messages sent to Firebase per visitor and topic, against FCM's topic fanout limit. Experimental, will go away in the future. See [Firebase (FCM)](#firebase-fcm).                                                     |
 | `database-url`                             | `NTFY_DATABASE_URL`                             | *string (connection URL)*                           | -                 | PostgreSQL connection string (e.g. `postgres://user:pass@host:5432/ntfy`). If set, uses PostgreSQL for all database-backed stores (message cache, user manager, web push) instead of SQLite. See [database options](#database-options). |
-| `database-replica-urls`                    | `NTFY_DATABASE_REPLICA_URLS`                    | *list of strings (connection URLs)*                 | -                 | PostgreSQL read replica connection strings. Non-critical read-only queries are distributed across replicas (round-robin) with automatic fallback to primary. Requires `database-url`.                                                   |
+| `experimental-cluster-node-id`             | `NTFY_EXPERIMENTAL_CLUSTER_NODE_ID`             | *string*                                            | -                 | Experimental, not ready for production. Stable per-node identifier (e.g. the hostname).                                                                                                                                                 |
+| `experimental-cluster-listen`              | `NTFY_EXPERIMENTAL_CLUSTER_LISTEN`              | `[host]:port`                                       | -                 | Experimental, not ready for production. Private listen address for node-to-node traffic; setting it enables clustering (requires `database-url`).                                                                                        |
+| `experimental-cluster-advertise-url`       | `NTFY_EXPERIMENTAL_CLUSTER_ADVERTISE_URL`       | *URL*                                               | `http://<experimental-cluster-listen>` | Experimental, not ready for production. URL under which other nodes reach this node's cluster listener.                                                                                             |
+| `experimental-cluster-secret`              | `NTFY_EXPERIMENTAL_CLUSTER_SECRET`              | *string*                                            | -                 | Experimental, not ready for production. Shared secret authenticating node-to-node traffic; must match on all nodes.                                                                                                                      |
+| `experimental-cluster-batch-linger`        | `NTFY_EXPERIMENTAL_CLUSTER_BATCH_LINGER`        | *duration*                                          | `500ms`           | Experimental, not ready for production. How long messages wait to form a node-to-node delivery batch; `0` sends immediately.                                                                                                             |
+| `experimental-cluster-role`                | `NTFY_EXPERIMENTAL_CLUSTER_ROLE`                | `active` or `passive`                               | `active`          | Experimental, not ready for production. A `passive` node never leads the cluster's singleton jobs and never closes its subscribers to send them to another node; other active nodes do not count it as a place for theirs. Use it for a node that is not behind the load balancer (check `/v1/ready`, see [Health checks](#health-checks)). While a passive node is cut off from the database, its clients can miss messages published on other nodes, so give it test clients only. |
+| `experimental-cluster-drain-delay`         | `NTFY_EXPERIMENTAL_CLUSTER_DRAIN_DELAY`         | *duration*                                          | `15s`             | Experimental, not ready for production. When [draining on shutdown](#draining-on-shutdown), how long a node withdraws: it is not ready but still serves everything, so the load balancer stops sending it requests before the node turns read-only. |
+| `experimental-cluster-drain-duration`      | `NTFY_EXPERIMENTAL_CLUSTER_DRAIN_DURATION`      | *duration*                                          | `1m`              | Experimental, not ready for production. When [draining on shutdown](#draining-on-shutdown), how long an active node takes to close its subscriber connections, so they reconnect to the other nodes gradually; `0` closes them all at once. The service manager's stop timeout must be longer than the delay plus this. |
+| `database-replica-urls`                    | `NTFY_DATABASE_REPLICA_URLS`                    | *list of strings (connection URLs)*                 | -                 | PostgreSQL read replica connection strings. Non-critical read-only queries go to the least busy replica, with automatic fallback to primary.   Requires `database-url`.                                                   |
 | `cache-file`                               | `NTFY_CACHE_FILE`                               | *filename*                                          | -                 | If set, messages are cached in a local SQLite database instead of only in-memory. This allows for service restarts without losing messages in support of the since= parameter. See [message cache](#message-cache).                     |
 | `cache-duration`                           | `NTFY_CACHE_DURATION`                           | *duration*                                          | 12h               | Duration for which messages will be buffered before they are deleted. This is required to support the `since=...` and `poll=1` parameter. Set this to `0` to disable the cache entirely.                                                |
 | `cache-startup-queries`                    | `NTFY_CACHE_STARTUP_QUERIES`                    | *string (SQL queries)*                              | -                 | SQL queries to run during database startup; this is useful for tuning and [enabling WAL mode](#message-cache)                                                                                                                           |
@@ -2365,7 +2614,7 @@ variable before running the `ntfy` command (e.g. `export NTFY_LISTEN_HTTP=:80`).
 | `attachment-cache-dir`                     | `NTFY_ATTACHMENT_CACHE_DIR`                     | *directory or S3 URL*                               | -                 | Cache directory for attached files, or S3 URL for object storage (format: `s3://KEY:SECRET@BUCKET[/PREFIX]?region=REGION[&endpoint=ENDPOINT][&disable_http2=true]`).                                                                    |
 | `attachment-total-size-limit`              | `NTFY_ATTACHMENT_TOTAL_SIZE_LIMIT`              | *size*                                              | 5G                | Limit of the on-disk attachment cache directory. If the limits is exceeded, new attachments will be rejected.                                                                                                                           |
 | `attachment-file-size-limit`               | `NTFY_ATTACHMENT_FILE_SIZE_LIMIT`               | *size*                                              | 15M               | Per-file attachment size limit (e.g. 300k, 2M, 100M). Larger attachment will be rejected.                                                                                                                                               |
-| `attachment-expiry-duration`               | `NTFY_ATTACHMENT_EXPIRY_DURATION`               | *duration*                                          | 3h                | Duration after which uploaded attachments will be deleted (e.g. 3h, 20h). Strongly affects `visitor-attachment-total-size-limit`.                                                                                                       |
+| `attachment-expiry-duration`               | `NTFY_ATTACHMENT_EXPIRY_DURATION`               | *duration*                                          | 3h                | Duration after which uploaded attachments will be deleted (e.g. 3h, 20h). Capped at `cache-duration`. Strongly affects `visitor-attachment-total-size-limit`.                                                                                                       |
 | `smtp-sender-addr`                         | `NTFY_SMTP_SENDER_ADDR`                         | `host:port`                                         | -                 | SMTP server address to allow email sending                                                                                                                                                                                              |
 | `smtp-sender-user`                         | `NTFY_SMTP_SENDER_USER`                         | *string*                                            | -                 | SMTP user; only used if e-mail sending is enabled                                                                                                                                                                                       |
 | `smtp-sender-pass`                         | `NTFY_SMTP_SENDER_PASS`                         | *string*                                            | -                 | SMTP password; only used if e-mail sending is enabled                                                                                                                                                                                   |
@@ -2389,7 +2638,7 @@ variable before running the `ntfy` command (e.g. `export NTFY_LISTEN_HTTP=:80`).
 | `visitor-attachment-daily-bandwidth-limit` | `NTFY_VISITOR_ATTACHMENT_DAILY_BANDWIDTH_LIMIT` | *size*                                              | 500M              | Rate limiting: Total daily traffic limit per visitor, covering attachment downloads/uploads and messages replayed from the cache by poll requests. This is to protect your bandwidth costs from exploding.                              |
 | `visitor-email-limit-burst`                | `NTFY_VISITOR_EMAIL_LIMIT_BURST`                | *number*                                            | 16                | Rate limiting:Initial limit of e-mails per visitor                                                                                                                                                                                      |
 | `visitor-email-limit-replenish`            | `NTFY_VISITOR_EMAIL_LIMIT_REPLENISH`            | *duration*                                          | 1h                | Rate limiting: Strongly related to `visitor-email-limit-burst`: The rate at which the bucket is refilled                                                                                                                                |
-| `visitor-message-daily-limit`              | `NTFY_VISITOR_MESSAGE_DAILY_LIMIT`              | *number*                                            | -                 | Rate limiting: Allowed number of messages per day per visitor, reset every day at midnight (UTC). By default, this value is unset.                                                                                                      |
+| `visitor-message-daily-limit`              | `NTFY_VISITOR_MESSAGE_DAILY_LIMIT`              | *number*                                            | -                 | Rate limiting: Allowed number of messages per day per visitor, reset every 24 hours at the visitor's own time of day. By default, this value is unset.                                                                                  |
 | `visitor-request-limit-burst`              | `NTFY_VISITOR_REQUEST_LIMIT_BURST`              | *number*                                            | 60                | Rate limiting: Allowed GET/PUT/POST requests per second, per visitor. This setting is the initial bucket of requests each visitor has                                                                                                   |
 | `visitor-request-limit-replenish`          | `NTFY_VISITOR_REQUEST_LIMIT_REPLENISH`          | *duration*                                          | 5s                | Rate limiting: Strongly related to `visitor-request-limit-burst`: The rate at which the bucket is refilled                                                                                                                              |
 | `visitor-request-limit-exempt-hosts`       | `NTFY_VISITOR_REQUEST_LIMIT_EXEMPT_HOSTS`       | *comma-separated host/IP/CIDR list*                 | -                 | Rate limiting: List of hostnames and IPs to be exempt from request rate limiting                                                                                                                                                        |
@@ -2402,7 +2651,7 @@ variable before running the `ntfy` command (e.g. `export NTFY_LISTEN_HTTP=:80`).
 | `ban-file`                                 | `NTFY_BAN_FILE`                                 | *filename*                                          | -                 | Abuse ban-feed: file confirmed abusive visitor IPs are appended to, for fail2ban to tail. Empty disables the feature. See [Banning bad actors](#banning-bad-actors-fail2ban)                                                             |
 | `ban-window`                               | `NTFY_BAN_WINDOW`                               | *duration*                                          | 10m               | Abuse ban-feed: rolling window over which weighted strikes are counted, per IP prefix                                                                                                                                                     |
 | `ban-threshold`                            | `NTFY_BAN_THRESHOLD`                            | *number*                                            | 100               | Abuse ban-feed: weighted strikes per `ban-window` before a prefix is written to `ban-file`                                                                                                                                             |
-| `ban-weights`                              | `NTFY_BAN_WEIGHTS`                              | *list of KEY:WEIGHT*                                | `42909:10`| Abuse ban-feed: per-code strike weights (exact code, family `429*`, or `*`; longest match wins; `0` exempts). See [Banning bad actors](#banning-bad-actors-fail2ban)                                                                     |
+| `ban-weights`                              | `NTFY_BAN_WEIGHTS`                              | *list of KEY:WEIGHT*                                | `42909:2`, `50701:0.05`, `41002:0.05`| Abuse ban-feed: per-code strike weights (exact code, family `429*`, or `*`; longest match wins; `0` exempts). See [Banning bad actors](#banning-bad-actors-fail2ban)                                                                     |
 | `web-root`                                 | `NTFY_WEB_ROOT`                                 | *path*, e.g. `/` or `/app`, or `disable`            | `/`               | Sets root of the web app (e.g. /, or /app), or disables it entirely (disable)                                                                                                                                                           |
 | `enable-signup`                            | `NTFY_ENABLE_SIGNUP`                            | *boolean* (`true` or `false`)                       | `false`           | Allows users to sign up via the web app, or API                                                                                                                                                                                         |
 | `enable-login`                             | `NTFY_ENABLE_LOGIN`                             | *boolean* (`true` or `false`)                       | `false`           | Allows users to log in via the web app, or API                                                                                                                                                                                          |
@@ -2422,7 +2671,7 @@ variable before running the `ntfy` command (e.g. `export NTFY_LISTEN_HTTP=:80`).
 | `log-file`                                 | `NTFY_LOG_FILE`                                 | *string*                                            | -                 | Defines the filename to write logs to. If this is not set, ntfy logs to stderr                                                                                                                                                          |
 | `log-level`                                | `NTFY_LOG_LEVEL`                                | *string*                                            | `info`            | Defines the default log level, can be one of trace, debug, info, warn or error                                                                                                                                                          |
 
-The format for a *duration* is: `<number>(smhd)`, e.g. 30s, 20m, 1h or 3d.
+The format for a *duration* is: `<number>(smhd)`, e.g. 30s, 20m, 1h or 3d.   
 The format for a *size* is: `<number>(GMK)`, e.g. 1G, 200M or 4000k.
 
 ## Command line options
@@ -2439,7 +2688,7 @@ CATEGORY:
 DESCRIPTION:
    Run the ntfy server and listen for incoming requests
 
-   The command will load the configuration from /etc/ntfy/server.yml. Config options can
+   The command will load the configuration from /etc/ntfy/server.yml. Config options can 
    be overridden using the command line options.
 
    Examples:
@@ -2456,13 +2705,15 @@ OPTIONS:
    --log-file value, --log_file value                                                                                     set log file, default is STDOUT [$NTFY_LOG_FILE]
    --config value, -c value                                                                                               config file (default: "/etc/ntfy/server.yml") [$NTFY_CONFIG_FILE]
    --base-url value, --base_url value, -B value                                                                           externally visible base URL for this host (e.g. https://ntfy.sh) [$NTFY_BASE_URL]
-   --listen-http value, --listen_http value, -l value                                                                     ip:port used as HTTP listen address (default: ":80") [$NTFY_LISTEN_HTTP]
+   --listen-http value, --listen_http value, -l value                                                                     ip:port used as HTTP listen address; several comma-separated addresses are allowed (default: ":80") [$NTFY_LISTEN_HTTP]
    --listen-https value, --listen_https value, -L value                                                                   ip:port used as HTTPS listen address [$NTFY_LISTEN_HTTPS]
    --listen-unix value, --listen_unix value, -U value                                                                     listen on unix socket path [$NTFY_LISTEN_UNIX]
    --listen-unix-mode value, --listen_unix_mode value                                                                     file permissions of unix socket, e.g. 0700 (default: system default) [$NTFY_LISTEN_UNIX_MODE]
+   --experimental-listen-admin-unix value, --experimental_listen_admin_unix value                                         experimental: unix socket path for credential-less local admin API access, e.g. /run/ntfy/admin.sock; empty or "-" disables it [$NTFY_EXPERIMENTAL_LISTEN_ADMIN_UNIX]
    --key-file value, --key_file value, -K value                                                                           private key file, if listen-https is set [$NTFY_KEY_FILE]
    --cert-file value, --cert_file value, -E value                                                                         certificate file, if listen-https is set [$NTFY_CERT_FILE]
    --firebase-key-file value, --firebase_key_file value, -F value                                                         Firebase credentials file; if set additionally publish to FCM topic [$NTFY_FIREBASE_KEY_FILE]
+   --experimental-firebase-limit value, --experimental_firebase_limit value                                               limit Firebase messages per visitor and topic, e.g. 'defaults' or 'visitor-burst=5,visitor-refill=1m,topic-burst=10,topic-refill=6m' (experimental, for FCM's topic fanout limit; will be removed in a future release) [$NTFY_EXPERIMENTAL_FIREBASE_LIMIT]
    --cache-file value, --cache_file value, -C value                                                                       cache file used for message caching [$NTFY_CACHE_FILE]
    --cache-duration since, --cache_duration since, -b since                                                               buffer messages for this time to allow since requests (default: "12h") [$NTFY_CACHE_DURATION]
    --cache-batch-size value, --cache_batch_size value                                                                     max size of messages to batch together when writing to message cache (if zero, writes are synchronous) (default: 0) [$NTFY_BATCH_SIZE]
@@ -2529,5 +2780,5 @@ OPTIONS:
    --web-push-startup-queries value, --web_push_startup_queries value                                                     queries run when the web push database is initialized [$NTFY_WEB_PUSH_STARTUP_QUERIES]
    --web-push-expiry-duration value, --web_push_expiry_duration value                                                     automatically expire unused subscriptions after this time (default: "60d") [$NTFY_WEB_PUSH_EXPIRY_DURATION]
    --web-push-expiry-warning-duration value, --web_push_expiry_warning_duration value                                     send web push warning notification after this time before expiring unused subscriptions (default: "55d") [$NTFY_WEB_PUSH_EXPIRY_WARNING_DURATION]
-   --help, -h
+   --help, -h 
 ```
